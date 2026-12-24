@@ -44,15 +44,29 @@ pio device monitor -b 9600 # play over serial
 - `src/map.cpp` — LED-matrix minigame and the map↔story bridge.
 - `src/nfc.cpp` — async NFC read/write on the MFRC522 (request → tag presented → callback).
 - `src/hardware.cpp` — pin wiring and peripheral setup.
-- `editor.html` — standalone visual node-graph editor (see below).
+- `tools/editor.html` — standalone visual node-graph editor (see below).
+- `tools/simulator.html` — plays a story in the browser, without the box (see below).
 
 ## Story editor
 
-`editor.html` is a self-contained editor (just open it in a browser — Tailwind + highlight.js via CDN, no build step). Author stories as a node graph instead of hand-writing C++:
+`tools/editor.html` is a self-contained editor (just open it in a browser — Tailwind + highlight.js via CDN, no build step). Author stories as a node graph instead of hand-writing C++:
 
 - Pan/zoom canvas; nodes are boxes you drag around, with **Tidy** auto-layout.
 - Drag from a node's output ports to wire choices, PIN success, NFC success, map targets, and direct transitions.
 - Per-node props panel for id, display text, map config, PIN, NFC tag text (gate + write-to-tag), and syntax-highlighted `onNfc` / `onEnter` C++ snippets.
 - **Export C++** emits the `StoryNode` literals + `storyBegin()` ready to paste into `src/story.cpp`; **JSON** import/export round-trips the full editor state (incl. node positions). Auto-saves to `localStorage`. Dark/light mode.
+
+## Simulator
+
+`tools/simulator.html` plays a story in the browser, no box and no build step needed: serial output, keypad, LED matrix with joystick, and virtual NFC chips. The UI is in German.
+
+- **From the editor:** click **▶ Play**. Reloading the simulator tab fetches the current state of the story.
+- **From a file:** open `tools/simulator.html` and pick or drop a `story.json` (the editor's **Export JSON**). Nothing is uploaded.
+- **Controls:** arrow keys for the joystick, `0`–`9`, `A`–`D`, `*` and `#` for the keypad, press and hold a chip to put it on the reader.
+- **Debug** shows the current node, the solutions, the map table and a story check (missing targets, unreachable nodes, PINs that can't be typed, …). It also lets you jump to any node and simulate a power loss.
+
+`onEnter` / `onNfc` snippets run only if they consist of plain calls with constant values, e.g. `mapTeleportPlayer(3, 5);`. Anything else (`if`, variables, …) is skipped as a whole and listed in the story check.
+
+The player view hides the solutions on screen only. Anyone who has the `story.json` can read them in it.
 
 More detail in [`CLAUDE.md`](./CLAUDE.md).

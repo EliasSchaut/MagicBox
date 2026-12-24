@@ -36,7 +36,7 @@ Hardware globals (`customKeypad`, `lc`, joystick pins) live in `src/hardware.cpp
 
 ### Story graph
 
-`StoryGraph` is a fixed-capacity (`nodes[20]`) collection of `StoryNode`s. **Engine** (`StoryGraph` + handlers) lives in `src/story.cpp`; the **authored content** (node literals + `storyBegin()`) lives in `src/story_content.cpp` — that file is what the editor's "Export C++" overwrites wholesale, so the engine is never clobbered. The graph is **fully declarative**: each `StoryNode` literal wires itself via direct `StoryNode*` pointers (choices, `pinSuccess`, `next`) — there is no `connectNodes`/`connectPin`. `storyBegin()` just `addNode(&n)`s every node (feeding the `id`→node lookup used by `setGameState`/map collisions) and `jumpToNode(startId)`.
+`StoryGraph` is a fixed-capacity (`nodes[64]`) collection of `StoryNode`s. **Engine** (`StoryGraph` + handlers) lives in `src/story.cpp`; the **authored content** (node literals + `storyBegin()`) lives in `src/story_content.cpp` — that file is what the editor's "Export C++" overwrites wholesale, so the engine is never clobbered. The graph is **fully declarative**: each `StoryNode` literal wires itself via direct `StoryNode*` pointers (choices, `pinSuccess`, `next`) — there is no `connectNodes`/`connectPin`. `storyBegin()` just `addNode(&n)`s every node (feeding the `id`→node lookup used by `setGameState`/map collisions) and `jumpToNode(startId)`.
 
 Author nodes with designated initializers + the macros in `types.h`:
 
@@ -73,7 +73,18 @@ Author nodes with designated initializers + the macros in `types.h`:
 
 ### Visual editor
 
-`editor.html` (project root, standalone — Tailwind + highlight.js CDNs, no build) is a node-graph editor for authoring stories: pan/zoom canvas, drag-to-connect ports, per-field props panel, an `onEnter` C++ code editor, Tidy auto-layout. **Export C++** emits the node literals + `storyBegin()` ready to paste into `story.cpp`; JSON import/export round-trips the editor state (incl. positions).
+`tools/editor.html` (standalone — Tailwind + highlight.js CDNs, no build) is a node-graph editor for authoring stories: pan/zoom canvas, drag-to-connect ports, per-field props panel, an `onEnter` C++ code editor, Tidy auto-layout. **Export C++** emits the node literals + `storyBegin()` ready to paste into `story.cpp`; JSON import/export round-trips the editor state (incl. positions).
+
+**▶ Play** opens `simulator.html?from=editor` (relative, so both files must stay in the same folder) and hands over `{nodes, startNodeId}` via `postMessage` (the simulator sends `magicbox-ready`, the editor answers with `magicbox-story`). This also works for `file://` pages. If the simulator has no `window.opener`, it falls back to the editor's auto-save in `localStorage`.
+
+### Simulator
+
+`tools/simulator.html` (standalone, no CDNs, no build, German UI) plays a `story.json` in the browser. Two script blocks:
+
+- `<script id="engine">` — a **1:1 port of the firmware** (`story.cpp`, `main.cpp`, `map.cpp`, `nfc.cpp`) with the same function names and serial texts. No DOM access; clock and I/O are passed into `createBox(compiled, io)`, so it runs in Node too. **When you change engine behaviour, constants or serial texts in `src/`, make the same change here.** `compileStory()` mirrors the editor's `cppForNode()`, so the simulator plays what "Export C++" would emit; new node fields need both.
+- The second block is the UI. A page reload acts as a power loss (story, node id and chips are kept in `localStorage` under `magicbox-simulator`), "Neu starten" as a fresh flash.
+
+`onEnter`/`onNfc` bodies are parsed by `parseSnippet()`, never `eval`ed: only plain calls from `SNIPPET_API` with constant arguments (plus `tagText`, `MAP_BLOCK`, `F("…")`). Anything else skips the whole snippet and shows up in the story check. New story-facing C++ functions need an entry in `SNIPPET_API` and in `api` inside `createBox()`.
 
 ### Libraries
 

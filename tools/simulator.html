@@ -1,0 +1,1606 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MagicBox Simulator</title>
+<!--
+  Standalone simulator: plays a story.json (exported from editor.html) in the
+  browser, without the physical box. No build step, no CDN, nothing is uploaded.
+
+  Two script blocks:
+    #engine  A 1:1 port of the firmware (src/story.cpp, src/main.cpp,
+             src/map.cpp, src/nfc.cpp). No DOM access, clock and I/O are passed
+             in, so it also runs in Node. When the firmware changes, change it
+             here too; function names match the C++ on purpose.
+    (second) The user interface around it.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #dde3e5;
+    --panel: #f8fafa;
+    --ink: #1a2226;
+    --muted: #55636b;
+    --line: #bfc9ce;
+    --hover: #e6ebed;
+    --key-blue: #2a62b0;
+    --key-red: #b93228;
+    --focus: #2a62b0;
+    --warn: #8a5200;
+    --error: #b3261e;
+    --face: #262c2f;
+    --face-line: #3c4549;
+    --face-ink: #dfe6e8;
+    --face-muted: #a3b0b6;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101518;
+      --panel: #192024;
+      --ink: #e5ebed;
+      --muted: #9dabb2;
+      --line: #333f45;
+      --hover: #253035;
+      --focus: #7fb0f5;
+      --warn: #e8b05c;
+      --error: #ff9188;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.45 var(--sans);
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  /* ---- top bar ---- */
+  .bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  .bar h1 { margin: 0; font-size: 16px; font-weight: 650; }
+  #story-name {
+    flex: 1 1 80px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .btn {
+    min-height: 34px;
+    padding: 5px 12px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn.primary { background: var(--key-blue); border-color: var(--key-blue); color: #fff; }
+  .btn.primary:hover { background: #235396; }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .switch { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; cursor: pointer; }
+  .switch input { width: 17px; height: 17px; margin: 0; accent-color: var(--key-blue); }
+
+  /* ---- layout ---- */
+  main {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 412px;
+    gap: 16px;
+    padding: 16px;
+  }
+  main.debug { grid-template-columns: minmax(0, 1fr) 412px 330px; }
+
+  /* ---- serial console ---- */
+  .story {
+    position: relative;
+    min-height: 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  #console {
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    padding: 4px 24px 24px;
+    font: 15px/1.6 var(--mono);
+  }
+  #console .block {
+    max-width: 74ch;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    color: var(--muted);
+  }
+  #console .block.fresh { color: var(--ink); }
+  #console .notice {
+    max-width: 74ch;
+    margin: 14px 0 0;
+    font: 13px/1.4 var(--sans);
+    color: var(--muted);
+  }
+  #empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 12px;
+    padding: 24px clamp(24px, 8%, 80px);
+    background: var(--panel);
+  }
+  #empty h2 { margin: 0; font-size: 22px; font-weight: 650; }
+  #empty p { margin: 0; max-width: 48ch; color: var(--muted); }
+  #load-error {
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 16px;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: var(--panel);
+    border: 1px solid var(--error);
+    border-radius: 6px;
+    color: var(--error);
+  }
+  body.dropping .story { outline: 3px solid var(--key-blue); outline-offset: -3px; }
+
+  /* ---- the box ---- */
+  .box-col { min-height: 0; overflow-y: auto; }
+  .box {
+    display: grid;
+    grid-template-columns: 208px 1fr;
+    gap: 22px 20px;
+    padding: 20px;
+    background: var(--face);
+    border: 1px solid #15191b;
+    border-radius: 10px;
+    color: var(--face-ink);
+    --focus: #9cc4ff;
+  }
+  .box[inert] { opacity: 0.45; }
+  .part { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; }
+
+  .matrix {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 4px;
+    width: 208px;
+    height: 208px;
+    padding: 9px;
+    background: #0b0d0e;
+    border-radius: 4px;
+  }
+  .led { border-radius: 50%; background: #2b1513; }
+  .led.on { background: #ff4230; box-shadow: 0 0 7px 1px rgba(255, 66, 48, 0.6); }
+
+  .stick {
+    position: relative;
+    width: 126px;
+    height: 126px;
+    border-radius: 50%;
+    background: #14181a;
+    border: 1px solid var(--face-line);
+    touch-action: none;
+    cursor: grab;
+  }
+  .stick:active { cursor: grabbing; }
+  .knob {
+    position: absolute;
+    left: 31px;
+    top: 31px;
+    width: 62px;
+    height: 62px;
+    border-radius: 50%;
+    background: #3f494e;
+    border: 5px solid #333c40;
+    pointer-events: none;
+  }
+
+  .keypad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; width: 208px; }
+  .key {
+    height: 46px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: var(--key-blue);
+    color: #fff;
+    font-size: 19px;
+    font-weight: 650;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .key.red { background: var(--key-red); }
+  .key:hover { filter: brightness(1.12); }
+  .key.down, .key:active { filter: brightness(0.75); }
+
+  .reader {
+    width: 126px;
+    height: 126px;
+    display: grid;
+    place-items: center;
+    text-align: center;
+    border-radius: 6px;
+    background: #1d4f94;
+    color: #fff;
+    font-size: 13px;
+    line-height: 1.3;
+    box-shadow: inset 0 0 0 9px #1d4f94, inset 0 0 0 10px #6f9bd4,
+                inset 0 0 0 14px #1d4f94, inset 0 0 0 15px #6f9bd4;
+  }
+  .reader.active { background: #2f74cf; font-weight: 650; }
+
+  .chips { grid-column: 1 / -1; border-top: 1px solid var(--face-line); padding-top: 16px; }
+  .chips p { margin: 0 0 12px; font-size: 13px; color: var(--face-muted); }
+  #chip-list { display: flex; flex-wrap: wrap; gap: 10px; }
+  .chip-row { display: flex; align-items: center; gap: 10px; }
+  .chip {
+    width: 58px;
+    height: 58px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid #c9d2d6;
+    background: #eef2f3;
+    color: #1a2226;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.15;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .chip:hover { background: #fff; }
+  .chip.held { border-color: #6fa6f2; background: #cfe1fa; }
+  .chip.add { background: transparent; border: 2px dashed var(--face-muted); color: var(--face-ink); }
+  .chip.add:hover { background: #333b3f; }
+  .chip-text {
+    width: 150px;
+    min-height: 32px;
+    padding: 4px 8px;
+    background: #14181a;
+    border: 1px solid var(--face-line);
+    border-radius: 5px;
+    color: var(--face-ink);
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+  main.debug #chip-list { flex-direction: column; }
+
+  /* ---- debug ---- */
+  .debug-col {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 16px 16px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 14px;
+  }
+  .debug-col h2 { margin: 18px 0 6px; font-size: 14px; font-weight: 650; }
+  .debug-col p { margin: 0 0 6px; }
+  .debug-col .mono, .debug-col td { font-family: var(--mono); font-size: 13px; }
+  .debug-col table { width: 100%; border-collapse: collapse; }
+  .debug-col td { padding: 3px 0; vertical-align: top; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .debug-col td:first-child { width: 92px; padding-right: 8px; color: var(--muted); }
+  .debug-col .row { display: flex; gap: 8px; margin-bottom: 8px; }
+  .debug-col select {
+    flex: 1;
+    min-width: 0;
+    min-height: 34px;
+    padding: 4px 6px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .issues { margin: 0; padding: 0; list-style: none; }
+  .issues li { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .issues b { font-weight: 650; }
+  .issues .error b { color: var(--error); }
+  .issues .warn b { color: var(--warn); }
+  .quiet { color: var(--muted); }
+
+  /* ---- narrower windows ---- */
+  @media (max-width: 1240px) {
+    /* Two rows, the whole area scrolls; the box sets the height of the first. */
+    main.debug { grid-template-columns: minmax(0, 1fr) 412px; grid-template-rows: auto auto; align-content: start; overflow-y: auto; }
+    main.debug .box-col, main.debug .debug-col { min-height: auto; overflow: visible; }
+    main.debug .debug-col { grid-column: 1 / -1; }
+  }
+  @media (min-width: 821px) and (max-width: 1240px) {
+    /* Keeps new text in view while the box and the debug panel scroll. */
+    main.debug .story { position: sticky; top: 0; align-self: start; height: calc(100dvh - 88px); }
+  }
+  @media (max-width: 820px) {
+    body { height: auto; min-height: 100%; }
+    main, main.debug { display: flex; flex-direction: column; padding: 10px; gap: 10px; overflow: visible; }
+    .story { height: 46vh; min-height: 260px; flex: none; }
+    #console { padding: 0 14px 14px; font-size: 14px; }
+    .box-col { overflow: visible; }
+    .box { max-width: 412px; margin: 0 auto; }
+    .bar { padding: 8px 10px; }
+  }
+  @media (max-width: 400px) {
+    .box { grid-template-columns: 188px 1fr; gap: 16px 10px; padding: 12px; }
+    .matrix, .keypad { width: 188px; }
+    .matrix { height: 188px; }
+    .stick, .reader { width: 108px; height: 108px; }
+    .knob { left: 22px; top: 22px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="bar">
+  <h1>MagicBox Simulator</h1>
+  <span id="story-name"></span>
+  <input type="file" id="file" accept=".json,application/json" hidden />
+  <button class="btn" id="btn-load" type="button">Story laden</button>
+  <button class="btn" id="btn-restart" type="button" disabled title="Beginnt die Story von vorn, wie nach einem frischen Flash. Beschriebene Chips werden zurückgesetzt.">Neu starten</button>
+  <label class="switch" title="Zeigt Lösungen, Knoten und die Story-Prüfung"><input type="checkbox" id="debug-toggle" /> Debug</label>
+</header>
+
+<main id="app">
+  <section class="story" aria-label="Serielle Ausgabe">
+    <div id="console" role="log" aria-live="polite" tabindex="0"></div>
+    <div id="empty">
+      <h2>Story laden</h2>
+      <p>Wähle die <code>story.json</code> aus dem Editor oder zieh sie in dieses Fenster. Die Datei bleibt auf deinem Rechner.</p>
+      <button class="btn primary" id="btn-load-empty" type="button">Datei auswählen</button>
+    </div>
+    <div id="load-error" role="alert" hidden>
+      <span id="load-error-text"></span>
+      <button class="btn" id="load-error-close" type="button">Schließen</button>
+    </div>
+  </section>
+
+  <section class="box-col" aria-label="MagicBox">
+    <div class="box" id="box" inert>
+      <div class="part"><div class="matrix" id="matrix" role="img" aria-label="LED-Matrix, aus"></div></div>
+      <div class="part"><div class="stick" id="stick" role="group" aria-label="Joystick, auch mit den Pfeiltasten steuerbar" title="Ziehen oder Pfeiltasten"><div class="knob" id="knob"></div></div></div>
+      <div class="part"><div class="keypad" id="keypad" role="group" aria-label="Tastenfeld"></div></div>
+      <div class="part"><div class="reader" id="reader">NFC-Leser</div></div>
+      <div class="chips">
+        <p>Chip gedrückt halten, um ihn an den Leser zu halten.</p>
+        <div id="chip-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="debug-col" id="debug" aria-label="Debug" hidden>
+    <h2>Aktueller Knoten</h2>
+    <div id="dbg-node"></div>
+    <h2>Springen</h2>
+    <div class="row">
+      <select id="dbg-jump" aria-label="Zielknoten"></select>
+      <button class="btn" id="dbg-jump-go" type="button">Springen</button>
+    </div>
+    <button class="btn" id="dbg-power" type="button" title="Schaltet die Box aus und wieder ein. Der Knoten bleibt, Map-Ziele und Position gehen verloren.">Stromausfall</button>
+    <h2 id="dbg-map-title">Map</h2>
+    <div id="dbg-map"></div>
+    <h2 id="dbg-issues-title">Story-Prüfung</h2>
+    <div id="dbg-issues"></div>
+  </aside>
+</main>
+
+<script id="engine">
+// ============================================================
+// Engine: port of the firmware. No DOM access in this block.
+// ============================================================
+const MagicBox = (() => {
+  'use strict';
+
+  const MAP_BLOCK = -1;                    // types.h
+  const MAX_NODES = 64;                    // story.h
+  const MAX_NEXT_HOPS = 64;                // story.cpp, enterNode()
+  const PIN_BUFFER_SIZE = 16;              // main.cpp
+  const MAX_TARGETS = 40;                  // map.cpp
+  const BLINK_INTERVAL_MS = 250;
+  const MOVE_DELAY_MS = 300;
+  const NFC_TEXT_MAX = 15;                 // nfc.h
+  const NFC_BLOCK_SIZE = 16;
+  const NFC_SAME_TAG_COOLDOWN_MS = 2000;   // nfc.cpp
+
+  const LETTERS = ['A', 'B', 'C', 'D'];
+
+  // ----------------------------------------------------------
+  // Tag payload: 16 bytes, null-terminated UTF-8 (see nfc.h)
+  // ----------------------------------------------------------
+  const byteLength = text => new TextEncoder().encode(text).length;
+
+  function encodeTag(text, max = NFC_BLOCK_SIZE) {
+    const data = new Uint8Array(NFC_BLOCK_SIZE);
+    data.set(new TextEncoder().encode(text).slice(0, max));
+    return data;
+  }
+
+  function decodeTag(data) {
+    const end = data.indexOf(0);
+    return new TextDecoder().decode(end < 0 ? data : data.slice(0, end));
+  }
+
+  // ----------------------------------------------------------
+  // onEnter / onNfc snippets
+  //
+  // Only plain calls with constant arguments are supported. Anything else
+  // rejects the WHOLE snippet: running just the calls inside e.g. an `if`
+  // would do something the box does not do.
+  // ----------------------------------------------------------
+  const SNIPPET_API = {
+    mapEnable: [], mapDisable: [],
+    mapTeleportPlayer: ['int', 'int'],
+    mapSetTarget: ['int', 'int', 'int'],
+    mapRemoveTarget: ['int', 'int'],
+    mapClearTargets: [],
+    mapSetBlocker: ['int', 'int'],
+    mapRemoveBlocker: ['int', 'int'],
+    mapClearBlockers: [],
+    setGameState: ['int'],
+    printSerial: ['text'], printSerialBlock: ['text'], printCurrent: [],
+    nfcRequestWrite: ['text', 'null'], nfcCancel: [],
+  };
+  const TAG_TEXT = { tagText: true };      // placeholder, replaced at run time
+
+  function tokenize(code) {
+    const re = /\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|("(?:[^"\\\n]|\\.)*")|([A-Za-z_]\w*)|(-?\d+)(?![\w.])|([(),;])/y;
+    const tokens = [];
+    while (re.lastIndex < code.length) {
+      const at = re.lastIndex;
+      const m = re.exec(code);
+      if (!m) {
+        // Left to the parser: it stops at the first problem, so for `if (a == b)`
+        // it names the `if` and not the `==`.
+        tokens.push({ type: 'unknown', value: code.slice(at).split('\n')[0].trim().slice(0, 40) });
+        break;
+      }
+      if (m[1] !== undefined) tokens.push({ type: 'text', value: unescapeCpp(m[1].slice(1, -1)) });
+      else if (m[2] !== undefined) tokens.push({ type: 'name', value: m[2] });
+      else if (m[3] !== undefined) tokens.push({ type: 'int', value: parseInt(m[3], 10) });
+      else if (m[4] !== undefined) tokens.push({ type: m[4], value: m[4] });
+    }
+    return tokens;
+  }
+
+  function unescapeCpp(s) {
+    const map = { n: '\n', r: '\r', t: '\t', '"': '"', "'": "'", '\\': '\\' };
+    return s.replace(/\\(.)/g, (all, c) => {
+      if (!(c in map)) throw new Error(`Die Zeichenfolge „${all}“ wird nicht unterstützt`);
+      return map[c];
+    });
+  }
+
+  function parseSnippet(code, allowTagText) {
+    const calls = [];
+    try {
+      const tokens = tokenize(code);
+      let i = 0;
+      const show = t => t ? `„${t.value}“` : 'das Ende';
+      const expect = type => {
+        if (tokens[i]?.type !== type) throw new Error(`„${type}“ erwartet, gefunden: ${show(tokens[i])}`);
+        return tokens[i++];
+      };
+      const readText = () => {
+        let text = expect('text').value;
+        while (tokens[i]?.type === 'text') text += tokens[i++].value;   // "a" "b"
+        return { type: 'text', value: text };
+      };
+      const readArg = () => {
+        const t = tokens[i];
+        if (t?.type === 'text') return readText();
+        if (t?.type === 'int') { i++; return t; }
+        if (t?.type === 'name') {
+          i++;
+          if (t.value === 'MAP_BLOCK') return { type: 'int', value: MAP_BLOCK };
+          if (t.value === 'nullptr' || t.value === 'NULL') return { type: 'null', value: null };
+          if (t.value === 'tagText' && allowTagText) return { type: 'text', value: TAG_TEXT };
+          if (t.value === 'F') { expect('('); const text = readText(); expect(')'); return text; }
+        }
+        throw new Error(`${show(t)} wird als Wert nicht unterstützt`);
+      };
+
+      while (i < tokens.length) {
+        if (tokens[i].type === ';') { i++; continue; }
+        const name = tokens[i].value;
+        if (tokens[i].type !== 'name' || !Object.hasOwn(SNIPPET_API, name)) {
+          throw new Error(`${show(tokens[i])} wird nicht unterstützt`);
+        }
+        i++;
+        expect('(');
+        const args = [];
+        if (tokens[i]?.type !== ')') {
+          args.push(readArg());
+          while (tokens[i]?.type === ',') { i++; args.push(readArg()); }
+        }
+        expect(')');
+        expect(';');
+        const types = SNIPPET_API[name];
+        if (args.length !== types.length || args.some((a, k) => a.type !== types[k])) {
+          throw new Error(`${name}() hat hier andere Werte als erwartet`);
+        }
+        calls.push({ name, args: args.map(a => a.value) });
+      }
+      return { calls, error: null };
+    } catch (err) {
+      return { calls: [], error: err.message };
+    }
+  }
+
+  // ----------------------------------------------------------
+  // story.json → playable nodes
+  // ----------------------------------------------------------
+
+  // Same defaults as handleImport() in editor.html.
+  function normalizeStory(raw) {
+    if (!raw || !Array.isArray(raw.nodes)) throw new Error('Das ist keine Story-Datei, die Liste „nodes“ fehlt.');
+    if (raw.nodes.length === 0) throw new Error('Die Story enthält keine Knoten.');
+    const nodes = raw.nodes.map(n => {
+      const choices = Object.assign({ A: null, B: null, C: null, D: null }, n.choices || {});
+      return {
+        id: n.id,
+        name: String(n.name || `node${n.id}`),
+        display: String(n.display || ''),
+        choices,
+        choicesEnabled: n.choicesEnabled
+          ? Object.assign({ A: false, B: false, C: false, D: false }, n.choicesEnabled)
+          : { A: choices.A != null, B: choices.B != null, C: choices.C != null, D: choices.D != null },
+        next: n.next ?? null,
+        nextEnabled: n.nextEnabled ?? (n.next != null),
+        activateMap: !!n.activateMap,
+        mapTargets: (n.mapTargets || []).map(t => ({ x: t.x ?? 0, y: t.y ?? 0, target: t.target ?? null })),
+        mapBlockers: (n.mapBlockers || []).map(b => ({ x: b.x ?? 0, y: b.y ?? 0 })),
+        expectedPin: String(n.expectedPin || ''),
+        pinSuccess: n.pinSuccess ?? null,
+        expectedNfc: String(n.expectedNfc || ''),
+        nfcSuccess: n.nfcSuccess ?? null,
+        nfcWriteText: String(n.nfcWriteText || ''),
+        onNfc: String(n.onNfc || ''),
+        onEnter: String(n.onEnter || ''),
+      };
+    });
+    return { nodes, startNodeId: raw.startNodeId ?? nodes[0].id };
+  }
+
+  // Follows cppForNode() in editor.html, so the simulator plays exactly what
+  // "Export C++" would put on the box.
+  function compileStory(story) {
+    const nodes = story.nodes.map(n => ({ id: n.id, name: n.name }));
+    const byId = new Map();
+    nodes.forEach(n => { if (!byId.has(n.id)) byId.set(n.id, n); });
+    const ref = id => (id === null ? null : byId.get(id) ?? null);
+    const cppText = s => s.replace(/\r/g, '');
+
+    story.nodes.forEach((n, i) => {
+      const next = n.nextEnabled ? ref(n.next) : null;
+      const hasNext = !!n.nextEnabled && n.next !== null;
+      const choice = k => (!hasNext && n.choicesEnabled[k] ? ref(n.choices[k]) : null);
+      const cells = [
+        ...n.mapTargets.filter(t => ref(t.target)).map(t => ({ x: t.x, y: t.y, storyID: ref(t.target).id })),
+        ...n.mapBlockers.map(b => ({ x: b.x, y: b.y, storyID: MAP_BLOCK })),
+      ];
+      const pinSuccess = n.expectedPin ? ref(n.pinSuccess) : null;
+      const nfcSuccess = n.expectedNfc ? ref(n.nfcSuccess) : null;
+      Object.assign(nodes[i], {
+        display: cppText(n.display),
+        next,
+        choiceA: choice('A'), choiceB: choice('B'), choiceC: choice('C'), choiceD: choice('D'),
+        activateMap: n.activateMap,
+        mapTargets: cells,
+        expectedPin: pinSuccess ? cppText(n.expectedPin) : null,
+        pinSuccess,
+        expectedNfc: nfcSuccess ? cppText(n.expectedNfc) : null,
+        nfcSuccess,
+        nfcWriteText: n.nfcWriteText ? cppText(n.nfcWriteText) : null,
+        onNfc: n.onNfc.trim() ? parseSnippet(n.onNfc, true) : null,
+        onEnter: n.onEnter.trim() ? parseSnippet(n.onEnter, false) : null,
+      });
+    });
+    return { nodes, startId: byId.has(story.startNodeId) ? story.startNodeId : 0 };
+  }
+
+  // ----------------------------------------------------------
+  // Story check
+  // ----------------------------------------------------------
+  function checkStory(story, compiled) {
+    const issues = [];
+    const add = (level, where, text) => issues.push({ level, where, text });
+    const ids = new Set(story.nodes.map(n => n.id));
+    const missing = id => id !== null && !ids.has(id);
+
+    if (story.nodes.length > MAX_NODES) {
+      add('error', 'Story', `${story.nodes.length} Knoten, die Box kennt nur die ersten ${MAX_NODES}. Map-Ziele und Fortschritt funktionieren für die übrigen nicht.`);
+    }
+    if (!ids.has(story.startNodeId)) add('error', 'Story', 'Der Startknoten fehlt.');
+
+    const seenIds = new Set(), seenNames = new Set(), cells = new Set();
+    story.nodes.forEach((n, i) => {
+      const c = compiled.nodes[i];
+      const at = `${n.name} (#${n.id})`;
+
+      if (!Number.isInteger(n.id) || n.id < 0 || n.id > 32767) add('error', at, 'Die ID muss eine ganze Zahl von 0 bis 32767 sein.');
+      if (seenIds.has(n.id)) add('error', at, 'Diese ID ist doppelt vergeben.');
+      seenIds.add(n.id);
+      if (!/^[A-Za-z_]\w*$/.test(n.name)) add('error', at, 'Der Name ist kein gültiger C++-Name, der Export kompiliert nicht.');
+      if (seenNames.has(n.name)) add('error', at, 'Dieser Name ist doppelt vergeben, der Export kompiliert nicht.');
+      seenNames.add(n.name);
+
+      if (n.nextEnabled) {
+        if (n.next === null) add('warn', at, 'Direkter Übergang ohne Ziel.');
+        else if (missing(n.next)) add('error', at, `Direkter Übergang zu fehlendem Knoten #${n.next}.`);
+      } else {
+        for (const k of LETTERS) {
+          if (!n.choicesEnabled[k]) continue;
+          if (n.choices[k] === null) add('warn', at, `Auswahl ${k} hat kein Ziel.`);
+          else if (missing(n.choices[k])) add('error', at, `Auswahl ${k} führt zu fehlendem Knoten #${n.choices[k]}.`);
+        }
+      }
+      for (const t of n.mapTargets) {
+        if (t.target === null) add('warn', at, `Map-Ziel (${t.x}, ${t.y}) ist mit keinem Knoten verbunden.`);
+        else if (missing(t.target)) add('error', at, `Map-Ziel (${t.x}, ${t.y}) führt zu fehlendem Knoten #${t.target}.`);
+      }
+
+      if (n.expectedPin) {
+        if (n.pinSuccess === null) add('warn', at, 'PIN ohne Ziel, sie wird ignoriert.');
+        else if (missing(n.pinSuccess)) add('error', at, `PIN führt zu fehlendem Knoten #${n.pinSuccess}.`);
+        if (!/^[0-9]+$/.test(n.expectedPin)) add('error', at, `PIN „${n.expectedPin}“ lässt sich nicht eintippen, erlaubt sind nur Ziffern.`);
+        else if (n.expectedPin.length >= PIN_BUFFER_SIZE) add('error', at, `Die PIN ist zu lang, möglich sind ${PIN_BUFFER_SIZE - 1} Ziffern.`);
+      }
+      if (n.expectedNfc) {
+        if (n.nfcSuccess === null) add('warn', at, 'NFC-Text ohne Ziel, er wird ignoriert.');
+        else if (missing(n.nfcSuccess)) add('error', at, `NFC führt zu fehlendem Knoten #${n.nfcSuccess}.`);
+        if (byteLength(n.expectedNfc) > NFC_TEXT_MAX) add('error', at, `NFC-Text „${n.expectedNfc}“ passt nicht auf einen Chip (höchstens ${NFC_TEXT_MAX} Bytes, Umlaute zählen doppelt).`);
+        if (n.nfcWriteText) add('warn', at, 'Der Knoten beschreibt Chips und liest deshalb keine. Der erwartete NFC-Text ist wirkungslos.');
+      }
+      if (byteLength(n.nfcWriteText) > NFC_TEXT_MAX) add('error', at, `Schreibtext „${n.nfcWriteText}“ wird auf ${NFC_TEXT_MAX} Bytes gekürzt (Umlaute zählen doppelt).`);
+
+      for (const cell of c.mapTargets) cells.add(`${cell.x},${cell.y}`);
+      for (const field of ['onEnter', 'onNfc']) {
+        const snippet = c[field];
+        if (!snippet) continue;
+        if (snippet.error) add('warn', at, `${field} wird nicht simuliert: ${snippet.error}.`);
+        for (const { name, args } of snippet.calls) {
+          if (name === 'mapSetTarget' || name === 'mapSetBlocker') cells.add(`${args[0]},${args[1]}`);
+          if (/^map.*(Target|Blocker|Player)$/.test(name) && args.slice(0, 2).some(v => v < 0 || v > 7)) {
+            add('error', at, `${field}: ${name}(${args.join(', ')}) liegt außerhalb der Map (0 bis 7).`);
+          }
+          const id = name === 'setGameState' ? args[0] : name === 'mapSetTarget' ? args[2] : null;
+          if (id !== null && id !== MAP_BLOCK && !ids.has(id)) add('error', at, `${field}: ${name}() verweist auf fehlenden Knoten #${id}.`);
+        }
+      }
+    });
+
+    if (cells.size > MAX_TARGETS) {
+      add('warn', 'Story', `${cells.size} verschiedene Map-Felder insgesamt. Die Box merkt sich höchstens ${MAX_TARGETS} gleichzeitig und ignoriert weitere.`);
+    }
+
+    // Cyclic `next` chains: report each loop once.
+    const inLoop = new Set();
+    for (const start of compiled.nodes) {
+      const path = [];
+      let n = start;
+      while (n && !path.includes(n)) { path.push(n); n = n.next; }
+      if (!n || inLoop.has(n)) continue;
+      const loop = path.slice(path.indexOf(n));
+      loop.forEach(l => inLoop.add(l));
+      add('error', `${n.name} (#${n.id})`, `Direkte Übergänge laufen im Kreis: ${[...loop, n].map(l => l.name).join(' → ')}.`);
+    }
+
+    // Reachability.
+    const registry = new Map();
+    compiled.nodes.slice(0, MAX_NODES).forEach(n => { if (!registry.has(n.id)) registry.set(n.id, n); });
+    const reached = new Set();
+    const queue = [registry.get(compiled.startId)];
+    while (queue.length) {
+      const n = queue.pop();
+      if (!n || reached.has(n)) continue;
+      reached.add(n);
+      queue.push(n.next, ...n.mapTargets.map(t => registry.get(t.storyID)));
+      if (!n.next) queue.push(n.choiceA, n.choiceB, n.choiceC, n.choiceD, n.pinSuccess);
+      if (!n.next && !n.nfcWriteText) queue.push(n.nfcSuccess);
+      for (const { name, args } of [...(n.onEnter?.calls ?? []), ...(n.onNfc?.calls ?? [])]) {
+        if (name === 'setGameState') queue.push(registry.get(args[0]));
+        if (name === 'mapSetTarget') queue.push(registry.get(args[2]));
+      }
+    }
+    for (const n of compiled.nodes) {
+      if (!reached.has(n)) add('warn', `${n.name} (#${n.id})`, 'Vom Start aus nicht erreichbar.');
+    }
+
+    return issues.sort((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1));
+  }
+
+  // ----------------------------------------------------------
+  // The box
+  //
+  // io = {
+  //   now()            → milliseconds
+  //   serial(text)     serial output
+  //   frame(rows)      LED matrix changed (8 bytes, row = x, bit 0x80 >> y)
+  //   save(nodeId)     progress written to EEPROM
+  //   warn(text)       something the box would silently ignore
+  //   readJoystick()   → {x, y}, 0..1023 like analogRead
+  //   getKey()         → next keypad key or null
+  //   getTag()         → tag on the reader {uid, data} or null
+  //   tagWritten(tag)  the box wrote to a tag
+  // }
+  // ----------------------------------------------------------
+  function createBox(compiled, io) {
+    const nodes = compiled.nodes.slice(0, MAX_NODES);
+    let currentNode = null;
+    let depth = 0;
+
+    // ---- utils.h ----
+    const printSerial = text => io.serial(text);
+    const printSerialBlock = text => io.serial(`\n--------------------------------\r\n${text}\r\n\r\n\r\n`);
+
+    // ---- map.cpp ----
+    const playerPos = { x: 0, y: 0 };
+    let mapActive = false;
+    let armed = true;
+    let targets = [];
+    let blinkOn = true;
+    let lastBlinkToggle = 0;
+    let frameBuffer = new Array(8).fill(0);
+
+    const findTargetIndex = (x, y) => targets.findIndex(t => t.x === x && t.y === y);
+    const isBlockerAt = (x, y) => targets[findTargetIndex(x, y)]?.storyID === MAP_BLOCK;
+    const clamp = v => Math.max(0, Math.min(7, v));
+
+    function renderFrame() {
+      const newFrame = new Array(8).fill(0);
+      if (mapActive) {
+        for (const t of targets) {
+          if (t.x < 0 || t.x > 7 || t.y < 0 || t.y > 7) continue;
+          if (t.storyID === MAP_BLOCK || blinkOn) newFrame[t.x] |= 0x80 >> t.y;
+        }
+        newFrame[playerPos.x] |= 0x80 >> playerPos.y;
+      }
+      if (newFrame.some((row, i) => row !== frameBuffer[i])) {
+        frameBuffer = newFrame;
+        io.frame(frameBuffer);
+      }
+    }
+
+    function checkCollision() {
+      const target = targets[findTargetIndex(playerPos.x, playerPos.y)];
+      if (!target || target.storyID === MAP_BLOCK) return false;
+      setGameState(target.storyID);
+      return true;
+    }
+
+    function mapEnable() {
+      mapActive = true;
+      armed = true;
+      blinkOn = true;
+      lastBlinkToggle = io.now();
+      renderFrame();
+    }
+    function mapDisable() {
+      if (!mapActive) return;
+      mapActive = false;
+      renderFrame();
+    }
+    function mapTeleportPlayer(x, y) {
+      playerPos.x = clamp(x);
+      playerPos.y = clamp(y);
+      if (mapActive) renderFrame();
+    }
+    function mapSetTarget(x, y, storyID) {
+      const target = targets[findTargetIndex(x, y)];
+      if (target) target.storyID = storyID;
+      else if (targets.length < MAX_TARGETS) targets.push({ x, y, storyID });
+      else io.warn(`Map voll (${MAX_TARGETS} Felder), Feld (${x}, ${y}) wurde ignoriert.`);
+      if (mapActive) renderFrame();
+    }
+    function mapRemoveTarget(x, y) {
+      const idx = findTargetIndex(x, y);
+      if (idx < 0) return;
+      targets.splice(idx, 1);
+      if (mapActive) renderFrame();
+    }
+    function mapClearTargets() {
+      targets = [];
+      if (mapActive) renderFrame();
+    }
+    const mapSetBlocker = (x, y) => mapSetTarget(x, y, MAP_BLOCK);
+    function mapRemoveBlocker(x, y) {
+      if (isBlockerAt(x, y)) mapRemoveTarget(x, y);
+    }
+    function mapClearBlockers() {
+      targets = targets.filter(t => t.storyID !== MAP_BLOCK);
+      if (mapActive) renderFrame();
+    }
+
+    // hardware.cpp, readJoystrickDirection() + Position::move()
+    function readMove() {
+      const { x, y } = io.readJoystick();
+      if (x < 300) return { dx: -1, dy: 0 };
+      if (x > 700) return { dx: 1, dy: 0 };
+      if (y < 300) return { dx: 0, dy: -1 };
+      if (y > 700) return { dx: 0, dy: 1 };
+      return null;
+    }
+
+    // Returns true when the C++ version would now sit in delay(MOVE_DELAY_MS).
+    function mapWalk() {
+      if (!mapActive) return false;
+      const move = readMove();
+      if (!armed) {
+        if (!move) armed = true;
+      } else if (move) {
+        const x = clamp(playerPos.x + move.dx), y = clamp(playerPos.y + move.dy);
+        const moved = x !== playerPos.x || y !== playerPos.y;
+        if (moved && !isBlockerAt(x, y)) {
+          playerPos.x = x;
+          playerPos.y = y;
+          renderFrame();
+          if (checkCollision()) {
+            armed = false;
+            return false;
+          }
+          return true;
+        }
+      }
+      const now = io.now();
+      if (now - lastBlinkToggle >= BLINK_INTERVAL_MS) {
+        lastBlinkToggle = now;
+        blinkOn = !blinkOn;
+        renderFrame();
+      }
+      return false;
+    }
+
+    // ---- nfc.cpp ----
+    let nfcState = 'IDLE';                 // IDLE | READ_PENDING | WRITE_PENDING
+    let nfcCallback = null;
+    let writeBuf = null;
+    let lastUid = null;
+    let lastOpMs = 0;
+
+    function nfcRequestRead(cb) { nfcState = 'READ_PENDING'; nfcCallback = cb; }
+    function nfcRequestWrite(text, cb) {
+      writeBuf = encodeTag(text, NFC_TEXT_MAX);
+      nfcState = 'WRITE_PENDING';
+      nfcCallback = cb;
+    }
+    function nfcCancel() { nfcState = 'IDLE'; nfcCallback = null; }
+
+    function nfcPoll() {
+      if (nfcState === 'IDLE') return;
+      const tag = io.getTag();
+      if (!tag) return;
+      const now = io.now();
+      const cooling = tag.uid === lastUid && now - lastOpMs < NFC_SAME_TAG_COOLDOWN_MS;
+      lastUid = tag.uid;
+      lastOpMs = now;                      // a resting tag keeps refreshing its cooldown
+      if (cooling) return;
+
+      const cb = nfcCallback;
+      if (nfcState === 'READ_PENDING') {
+        nfcCancel();                       // before the callback, which may re-arm
+        cb?.(decodeTag(tag.data));
+      } else {
+        tag.data = writeBuf.slice();
+        io.tagWritten(tag);
+        nfcCancel();
+        cb?.();
+      }
+    }
+
+    // ---- story.cpp ----
+    function printCurrent() { if (currentNode) printSerialBlock(currentNode.display); }
+
+    function enterNode(node) {
+      // Nested transitions (setGameState in onEnter) recurse. Without an end
+      // the box would run out of stack and crash.
+      if (depth >= 32) {
+        io.warn('setGameState() ruft sich endlos selbst auf. Die Box würde hier abstürzen.');
+        return;
+      }
+      depth++;
+      nfcCancel();
+      let guard = 0;
+      while (node && guard++ < MAX_NEXT_HOPS) {
+        currentNode = node;
+        mapDisable();
+        printSerialBlock(node.display);
+        for (const t of node.mapTargets) mapSetTarget(t.x, t.y, t.storyID);
+        if (node.activateMap) mapEnable();
+        if (node.onEnter) runSnippet(node, 'onEnter');
+        node = node.next;
+      }
+      armNfc();
+      if (currentNode) io.save(currentNode.id);
+      depth--;
+    }
+
+    function armNfc() {
+      if (nfcState !== 'IDLE' || !currentNode) return;
+      if (currentNode.nfcWriteText !== null) {
+        printSerial('Schreibe ');
+        printSerial(currentNode.nfcWriteText);
+        printSerial(' (Chip dranhalten)\n');
+        nfcRequestWrite(currentNode.nfcWriteText, handleNfcWritten);
+        return;
+      }
+      if (currentNode.expectedNfc !== null || currentNode.onNfc) nfcRequestRead(handleNfc);
+    }
+
+    function handleNfcWritten() {
+      if (currentNode && currentNode.nfcWriteText !== null) {
+        printSerial(currentNode.nfcWriteText);
+        printSerial(' geschrieben\n');
+      }
+      armNfc();
+    }
+
+    // storyGraph.jumpToNode()
+    function setGameState(id) {
+      const node = nodes.find(n => n.id === id);
+      if (node) enterNode(node);
+    }
+
+    function handleChoice(letter) {
+      if (!currentNode) return;
+      const next = currentNode['choice' + letter];
+      if (next) { enterNode(next); return; }
+      printSerial('Ungültige Auswahl! Sende Nachricht erneut:');
+      printCurrent();
+    }
+
+    function handlePin(pin) {
+      printSerial('Eingegebene Kombination: ');
+      printSerial(pin);
+      if (!currentNode || currentNode.expectedPin === null || !currentNode.pinSuccess) {
+        printSerial('\nHier wird keine Kombination erwartet! Sende Nachricht erneut:');
+        printCurrent();
+      } else if (pin === currentNode.expectedPin) {
+        enterNode(currentNode.pinSuccess);
+      } else {
+        printSerial('\nKombination ungültig! Sende Nachricht erneut:');
+        printCurrent();
+      }
+    }
+
+    function handleNfc(text) {
+      printSerial('Chip gelesen: ');
+      printSerial(text);
+      printSerial('\n');
+      if (!currentNode) return;
+      const node = currentNode;
+      if (node.onNfc) runSnippet(node, 'onNfc', text);
+      if (currentNode !== node) return;
+      if (node.expectedNfc !== null && node.nfcSuccess) {
+        if (text === node.expectedNfc) { enterNode(node.nfcSuccess); return; }
+        printSerial('\nFalscher Chip! Versuche einen anderen:');
+        printCurrent();
+      }
+      armNfc();
+    }
+
+    // ---- onEnter / onNfc ----
+    const api = {
+      mapEnable, mapDisable, mapTeleportPlayer, mapSetTarget, mapRemoveTarget, mapClearTargets,
+      mapSetBlocker, mapRemoveBlocker, mapClearBlockers, setGameState,
+      printSerial, printSerialBlock, printCurrent, nfcRequestWrite, nfcCancel,
+    };
+    function runSnippet(node, field, tagText) {
+      if (node[field].error) {
+        io.warn(`${field} von ${node.name} wurde übersprungen, der Code wird nicht simuliert.`);
+        return;
+      }
+      for (const { name, args } of node[field].calls) {
+        api[name](...args.map(a => (a === TAG_TEXT ? tagText : a)));
+      }
+    }
+
+    // ---- main.cpp ----
+    let pinBuffer = '';
+    let pinActive = false;
+
+    function handleInput(key) {
+      if (key === '*') { pinActive = true; pinBuffer = ''; return; }
+      if (key === '#') {
+        const pin = pinBuffer;
+        if (pinActive && pin.length > 0) handlePin(pin);
+        pinActive = false;
+        pinBuffer = '';
+        return;
+      }
+      if (key >= '0' && key <= '9') {
+        if (pinActive && pinBuffer.length < PIN_BUFFER_SIZE - 1) pinBuffer += key;
+        return;
+      }
+      if (LETTERS.includes(key)) handleChoice(key);
+    }
+
+    // delay() cannot block here: loop() returns early until the pause is over,
+    // then continues where the C++ version would (at the keypad).
+    let delayUntil = null;
+    function loop() {
+      if (delayUntil !== null) {
+        if (io.now() < delayUntil) return;
+        delayUntil = null;
+      } else {
+        nfcPoll();
+        if (mapWalk()) {
+          delayUntil = io.now() + MOVE_DELAY_MS;
+          return;
+        }
+      }
+      const key = io.getKey();
+      if (key) handleInput(key);
+    }
+
+    return {
+      // savedId: node id from EEPROM, or null after a fresh flash.
+      begin(savedId) { setGameState(savedId ?? compiled.startId); },
+      loop,
+      setGameState,
+      isDelaying: () => delayUntil !== null,
+      inspect: () => ({
+        node: currentNode, mapActive, playerPos: { ...playerPos }, targets: targets.map(t => ({ ...t })),
+        nfcState, pinActive, pinBuffer,
+      }),
+    };
+  }
+
+  // Tags a player needs for this story: one per expected text, except texts the
+  // story writes itself (those have to be earned), plus one blank tag. Sorted
+  // by a hash so the order gives nothing away.
+  function tagTextsFor(compiled) {
+    const written = new Set();
+    const write = text => written.add(decodeTag(encodeTag(text, NFC_TEXT_MAX)));
+    const expected = new Set();
+    for (const n of compiled.nodes) {
+      if (n.nfcWriteText !== null) write(n.nfcWriteText);
+      else if (n.expectedNfc !== null) expected.add(n.expectedNfc);
+      for (const { name, args } of [...(n.onEnter?.calls ?? []), ...(n.onNfc?.calls ?? [])]) {
+        if (name === 'nfcRequestWrite' && args[0] !== TAG_TEXT) write(args[0]);
+      }
+    }
+    const hash = s => [...s].reduce((h, c) => Math.imul(h ^ c.codePointAt(0), 16777619) >>> 0, 2166136261);
+    return [...expected].filter(t => !written.has(t)).sort((a, b) => hash(a) - hash(b)).concat('');
+  }
+
+  return {
+    MAP_BLOCK, MAX_TARGETS, NFC_TEXT_MAX,
+    encodeTag, decodeTag, byteLength,
+    parseSnippet, normalizeStory, compileStory, checkStory, createBox, tagTextsFor,
+  };
+})();
+</script>
+
+<script>
+// ============================================================
+// User interface
+// ============================================================
+'use strict';
+
+const STORE = 'magicbox-simulator';
+const TICK_MS = 10;
+const MIN_TAG_MS = 250;                    // a quick click still counts as "held to the reader"
+
+const $ = id => document.getElementById(id);
+function h(tag, props = {}, ...children) {
+  const el = Object.assign(document.createElement(tag), props);
+  el.append(...children);
+  return el;
+}
+
+let session = null;   // { name, story, compiled, issues, tags, savedId }
+let box = null;
+let runtimeWarnings = new Set();
+let debug = false;
+
+// ============================================================
+// Persistence: a page reload behaves like a power loss.
+// ============================================================
+function persist() {
+  const data = { debug };
+  if (session) {
+    Object.assign(data, {
+      name: session.name,
+      story: session.story,
+      savedId: session.savedId,
+      tags: session.tags.map(t => ({ uid: t.uid, text: MagicBox.decodeTag(t.data), initial: t.initial })),
+    });
+  }
+  try { localStorage.setItem(STORE, JSON.stringify(data)); } catch (_) { /* private mode or full: play on without saving */ }
+}
+
+function readStore() {
+  try { return JSON.parse(localStorage.getItem(STORE)) ?? {}; } catch (_) { return {}; }
+}
+
+// ============================================================
+// Loading a story
+// ============================================================
+function makeTag(uid, text, initial = text) {
+  return { uid, initial, data: MagicBox.encodeTag(text) };
+}
+
+function openStory(raw, name, restore = null) {
+  const story = MagicBox.normalizeStory(raw);
+  const compiled = MagicBox.compileStory(story);
+  session = {
+    name, story, compiled,
+    issues: MagicBox.checkStory(story, compiled),
+    tags: restore?.tags?.map(t => makeTag(t.uid, t.text, t.initial))
+      ?? MagicBox.tagTextsFor(compiled).map((text, i) => makeTag(i + 1, text)),
+    savedId: restore?.savedId ?? null,
+  };
+  $('story-name').textContent = name;
+  $('empty').hidden = true;
+  $('load-error').hidden = true;
+  $('box').inert = false;
+  $('btn-restart').disabled = false;
+  $('dbg-jump').replaceChildren(...compiled.nodes.map((n, i) => h('option', { value: i }, `#${n.id} ${n.name}`)));
+  $('console').replaceChildren();
+  setDebug(debug);                         // the panel only shows with a story
+  powerOn();
+}
+
+function showLoadError(text) {
+  $('load-error-text').textContent = text;
+  $('load-error').hidden = false;
+}
+
+async function openFile(file) {
+  if (!file) return;
+  let raw;
+  try {
+    raw = JSON.parse(await file.text());
+  } catch (_) {
+    showLoadError(`${file.name} ist keine gültige JSON-Datei. Exportiere die Story im Editor über „Export JSON“.`);
+    return;
+  }
+  try {
+    openStory(raw, file.name);
+  } catch (err) {
+    showLoadError(`${file.name} konnte nicht geladen werden. ${err.message}`);
+  }
+}
+
+// ============================================================
+// Running the box
+// ============================================================
+const keyQueue = [];
+let heldTag = null;
+
+function powerOn() {
+  keyQueue.length = 0;
+  heldTag = null;
+  runtimeWarnings = new Set();
+  drawFrame(new Array(8).fill(0));
+  box = MagicBox.createBox(session.compiled, {
+    now: () => performance.now(),
+    serial: writeConsole,
+    frame: drawFrame,
+    save: id => { session.savedId = id; persist(); },
+    warn: text => runtimeWarnings.add(text),
+    readJoystick,
+    getKey: () => keyQueue.shift() ?? null,
+    getTag: () => heldTag,
+    tagWritten: () => { persist(); renderTags(); },
+  });
+  box.begin(session.savedId);
+  renderDebug();
+}
+
+function restart() {
+  if (!session) return;
+  session.savedId = null;
+  for (const t of session.tags) t.data = MagicBox.encodeTag(t.initial);
+  $('console').replaceChildren();
+  renderTags();
+  powerOn();
+}
+
+setInterval(() => {
+  if (!box) return;
+  const couldRead = !box.isDelaying();
+  box.loop();
+  if (couldRead) tapped.clear();
+  renderDebug();
+}, TICK_MS);
+
+// ============================================================
+// Console
+// ============================================================
+const MAX_BLOCKS = 400;
+let batchStart = null;                     // first block written in this tick
+
+function writeConsole(text) {
+  const out = $('console');
+  text = text.replace(/\r\n/g, '\n');
+  let block = out.lastElementChild;
+  if (!block || !block.classList.contains('block') || text.startsWith('\n--------')) {
+    block = h('div', { className: 'block' });
+    out.append(block);
+    while (out.childElementCount > MAX_BLOCKS) out.firstElementChild.remove();
+  }
+  block.append(text);
+  if (!batchStart) {
+    batchStart = block;
+    queueMicrotask(settleConsole);
+  }
+}
+
+// Shows the new output from its beginning: long texts start at the top of the
+// console instead of being scrolled past.
+function settleConsole() {
+  const out = $('console');
+  const first = batchStart;
+  batchStart = null;
+  let fresh = false;
+  for (const el of out.children) {
+    if (el === first) fresh = true;
+    el.classList.toggle('fresh', fresh);
+  }
+  if (first.isConnected) out.scrollTop = first.offsetTop - out.offsetTop;
+}
+
+function notice(text) {
+  $('console').append(h('p', { className: 'notice' }, text));
+}
+
+// ============================================================
+// LED matrix: x to the right, y up (like the joystick)
+// ============================================================
+const leds = [];
+for (let y = 7; y >= 0; y--) {
+  for (let x = 0; x < 8; x++) {
+    const led = h('div', { className: 'led' });
+    leds.push({ led, x, y });
+    $('matrix').append(led);
+  }
+}
+function drawFrame(rows) {
+  for (const { led, x, y } of leds) led.classList.toggle('on', !!(rows[x] & (0x80 >> y)));
+  $('matrix').setAttribute('aria-label', rows.some(r => r) ? 'LED-Matrix, an' : 'LED-Matrix, aus');
+}
+
+// ============================================================
+// Joystick
+// ============================================================
+const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowDown: [0, -1], ArrowUp: [0, 1] };
+const heldArrows = new Set();
+const tapped = new Set();                  // short taps count until the box has read them once
+let stickDrag = null;                      // {x, y} in -1..1 while dragging
+
+function stickPosition() {
+  if (stickDrag) return stickDrag;
+  let x = 0, y = 0;
+  for (const key of new Set([...heldArrows, ...tapped])) { x += ARROWS[key][0]; y += ARROWS[key][1]; }
+  return { x: Math.sign(x), y: Math.sign(y) };
+}
+function readJoystick() {
+  const { x, y } = stickPosition();
+  return { x: 512 + x * 511, y: 512 + y * 511 };
+}
+function drawStick() {
+  const { x, y } = stickPosition();
+  $('knob').style.transform = `translate(${x * 28}px, ${-y * 28}px)`;
+}
+function dragStick(e) {
+  const r = $('stick').getBoundingClientRect();
+  const reach = r.width * 0.36;
+  let x = (e.clientX - r.left - r.width / 2) / reach;
+  let y = -(e.clientY - r.top - r.height / 2) / reach;
+  const len = Math.hypot(x, y);
+  if (len > 1) { x /= len; y /= len; }
+  // The box checks x before y. Drop the weaker axis so diagonals follow the
+  // direction the player mostly pushes.
+  stickDrag = Math.abs(x) >= Math.abs(y) ? { x, y: 0 } : { x: 0, y };
+  drawStick();
+}
+function releaseStick() { stickDrag = null; drawStick(); }
+
+$('stick').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  $('stick').setPointerCapture(e.pointerId);
+  dragStick(e);
+});
+$('stick').addEventListener('pointermove', e => { if (stickDrag) dragStick(e); });
+$('stick').addEventListener('pointerup', releaseStick);
+$('stick').addEventListener('pointercancel', releaseStick);
+
+// ============================================================
+// Keypad
+// ============================================================
+const keyButtons = {};
+for (const key of '123A456B789C*0#D') {
+  const button = h('button', { type: 'button', className: /\d/.test(key) ? 'key' : 'key red' }, key);
+  button.addEventListener('click', () => pressKey(key));
+  keyButtons[key] = button;
+  $('keypad').append(button);
+}
+function pressKey(key) {
+  if (box) keyQueue.push(key);
+}
+
+function isTyping(target) {
+  return target instanceof Element && target.matches('input:not([type=checkbox]), select, textarea');
+}
+document.addEventListener('keydown', e => {
+  if (!box || e.ctrlKey || e.metaKey || isTyping(e.target)) return;
+  if (e.key in ARROWS) {
+    e.preventDefault();
+    if (!e.repeat) { heldArrows.add(e.key); tapped.add(e.key); drawStick(); }
+    return;
+  }
+  const key = e.key.toUpperCase();
+  if (e.repeat || !Object.hasOwn(keyButtons, key)) return;
+  e.preventDefault();
+  keyButtons[key].classList.add('down');
+  setTimeout(() => keyButtons[key].classList.remove('down'), 120);
+  pressKey(key);
+});
+document.addEventListener('keyup', e => {
+  if (heldArrows.delete(e.key)) drawStick();
+});
+window.addEventListener('blur', () => {
+  heldArrows.clear();
+  releaseStick();
+  releaseTag();
+});
+
+// ============================================================
+// NFC tags
+// ============================================================
+let tagTimer = null;
+let heldSince = 0;
+
+function holdTag(tag) {
+  clearTimeout(tagTimer);
+  heldTag = tag;
+  heldSince = performance.now();
+  drawReader();
+}
+function releaseTag() {
+  if (!heldTag) return;
+  clearTimeout(tagTimer);
+  tagTimer = setTimeout(() => { heldTag = null; drawReader(); },
+    Math.max(0, MIN_TAG_MS - (performance.now() - heldSince)));
+}
+function drawReader() {
+  $('reader').classList.toggle('active', !!heldTag);
+  $('reader').textContent = heldTag ? `Chip ${heldTag.uid} liegt auf` : 'NFC-Leser';
+  for (const el of $('chip-list').querySelectorAll('[data-uid]')) {
+    el.classList.toggle('held', heldTag?.uid === Number(el.dataset.uid));
+  }
+}
+
+function renderTags() {
+  const list = $('chip-list');
+  // The box can write to a tag while it is being held. Keep the existing
+  // buttons then, replacing them would drop the pointer.
+  const uids = session.tags.map(t => t.uid).join() + debug;
+  if (list.dataset.uids !== uids) {
+    list.dataset.uids = uids;
+    list.replaceChildren(...session.tags.map(makeTagRow), makeAddButton());
+  }
+  for (const input of list.querySelectorAll('.chip-text')) {
+    const tag = session.tags.find(t => t.uid === Number(input.dataset.for));
+    if (document.activeElement !== input) input.value = MagicBox.decodeTag(tag.data);
+  }
+  drawReader();
+}
+
+function makeTagRow({ uid }) {
+  const tagOf = () => session.tags.find(t => t.uid === uid);
+  const button = h('button', { type: 'button', className: 'chip' }, 'Chip', h('br'), String(uid));
+  button.dataset.uid = uid;
+  button.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    button.setPointerCapture(e.pointerId);
+    holdTag(tagOf());
+  });
+  button.addEventListener('pointerup', releaseTag);
+  button.addEventListener('pointercancel', releaseTag);
+  button.addEventListener('contextmenu', e => e.preventDefault());
+  button.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    if (!e.repeat) holdTag(tagOf());
+  });
+  button.addEventListener('keyup', e => { if (e.key === 'Enter' || e.key === ' ') releaseTag(); });
+  button.addEventListener('blur', releaseTag);
+
+  const row = h('div', { className: 'chip-row' }, button);
+  if (debug) {
+    const input = h('input', { type: 'text', className: 'chip-text', placeholder: 'leer', spellcheck: false });
+    input.setAttribute('aria-label', `Text auf Chip ${uid}`);
+    input.dataset.for = uid;
+    input.addEventListener('input', () => {
+      const tag = tagOf();
+      tag.initial = input.value;
+      tag.data = MagicBox.encodeTag(input.value);
+      persist();
+    });
+    // Show what actually fits on the tag.
+    input.addEventListener('blur', () => { input.value = MagicBox.decodeTag(tagOf().data); });
+    row.append(input);
+  }
+  return row;
+}
+
+function makeAddButton() {
+  const button = h('button', { type: 'button', className: 'chip add', title: 'Leeren Chip hinzufügen' }, '+');
+  button.setAttribute('aria-label', 'Leeren Chip hinzufügen');
+  button.addEventListener('click', () => {
+    session.tags.push(makeTag(Math.max(0, ...session.tags.map(t => t.uid)) + 1, ''));
+    persist();
+    renderTags();
+  });
+  return button;
+}
+
+// ============================================================
+// Debug panel
+// ============================================================
+function setDebug(on) {
+  debug = on;
+  $('debug-toggle').checked = on;
+  $('app').classList.toggle('debug', on && !!session);
+  $('debug').hidden = !(on && session);
+  if (session) renderTags();
+  renderDebug();
+  persist();
+}
+
+let lastDebugKey = '';
+function renderDebug() {
+  if (!debug || !box) return;
+  const s = box.inspect();
+  const key = JSON.stringify([session.name, s.node?.name, s.node?.id, s.mapActive, s.playerPos, s.targets, s.nfcState, s.pinActive, s.pinBuffer, runtimeWarnings.size]);
+  if (key === lastDebugKey) return;
+  lastDebugKey = key;
+
+  const label = n => `${n.name} (#${n.id})`;
+  const calls = snippet => (snippet.error ? 'übersprungen' : snippet.calls.length === 1 ? '1 Aufruf' : `${snippet.calls.length} Aufrufe`);
+  const labelOf = id => { const n = session.compiled.nodes.find(m => m.id === id); return n ? label(n) : `#${id}`; };
+  const table = rows => h('table', {}, h('tbody', {}, ...rows.map(cells => h('tr', {}, ...cells.map(c => h('td', {}, c))))));
+
+  const n = s.node;
+  if (n) {
+    const rows = [];
+    for (const k of 'ABCD') if (n['choice' + k]) rows.push([k, label(n['choice' + k])]);
+    if (n.pinSuccess) rows.push([`*${n.expectedPin}#`, label(n.pinSuccess)]);
+    if (n.nfcSuccess) rows.push(['NFC', `„${n.expectedNfc}“ → ${label(n.nfcSuccess)}`]);
+    if (n.nfcWriteText !== null) rows.push(['Schreibt', `„${n.nfcWriteText}“`]);
+    if (n.onEnter) rows.push(['onEnter', calls(n.onEnter)]);
+    if (n.onNfc) rows.push(['onNfc', calls(n.onNfc)]);
+    rows.push(['NFC-Leser', { IDLE: 'wartet nicht', READ_PENDING: 'will lesen', WRITE_PENDING: 'will schreiben' }[s.nfcState]]);
+    if (s.pinActive) rows.push(['PIN-Puffer', `*${s.pinBuffer}`]);
+    $('dbg-node').replaceChildren(h('p', { className: 'mono' }, label(n)), table(rows));
+  } else {
+    $('dbg-node').replaceChildren(h('p', { className: 'quiet' }, 'Kein Knoten aktiv.'));
+  }
+
+  $('dbg-map-title').textContent = `Map (${s.targets.length}/${MagicBox.MAX_TARGETS} Felder)`;
+  $('dbg-map').replaceChildren(
+    h('p', {}, `${s.mapActive ? 'An' : 'Aus'}, Spieler auf (${s.playerPos.x}, ${s.playerPos.y})`),
+    ...(s.targets.length ? [table(s.targets.map(t => [`(${t.x}, ${t.y})`, t.storyID === MagicBox.MAP_BLOCK ? 'Blocker' : labelOf(t.storyID)]))] : []));
+
+  const issues = [...[...runtimeWarnings].map(text => ({ level: 'warn', where: 'Beim Spielen', text })), ...session.issues];
+  $('dbg-issues-title').textContent = issues.length ? `Story-Prüfung (${issues.length})` : 'Story-Prüfung';
+  $('dbg-issues').replaceChildren(issues.length
+    ? h('ul', { className: 'issues' }, ...issues.map(i => h('li', { className: i.level }, h('b', {}, i.where), h('br'), i.text)))
+    : h('p', { className: 'quiet' }, 'Keine Probleme gefunden.'));
+}
+
+$('dbg-jump-go').addEventListener('click', () => {
+  const node = session?.compiled.nodes[$('dbg-jump').value];
+  if (node) box.setGameState(node.id);
+});
+$('dbg-power').addEventListener('click', () => {
+  if (!session) return;
+  notice('Box aus- und wieder eingeschaltet.');
+  powerOn();
+});
+
+// ============================================================
+// Controls
+// ============================================================
+$('btn-load').addEventListener('click', () => $('file').click());
+$('btn-load-empty').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', e => {
+  openFile(e.target.files[0]);
+  e.target.value = '';                     // allow loading the same file again
+});
+$('btn-restart').addEventListener('click', restart);
+$('debug-toggle').addEventListener('change', e => setDebug(e.target.checked));
+$('load-error-close').addEventListener('click', () => { $('load-error').hidden = true; });
+
+let dragDepth = 0;
+const hasFiles = e => e.dataTransfer?.types.includes('Files');
+window.addEventListener('dragenter', e => { if (hasFiles(e)) { dragDepth++; document.body.classList.add('dropping'); } });
+window.addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dropping'); } });
+window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dropping');
+  openFile(e.dataTransfer.files[0]);
+});
+
+// ============================================================
+// Start: story from the editor ("▶ Play"), else the last one played
+// ============================================================
+function restoreLast(store) {
+  if (!store.story) return false;
+  try {
+    openStory(store.story, store.name ?? 'story.json', store);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// No answer from the editor window, or no link to it (some built-in browsers
+// open tabs without one). Where both pages share localStorage, the editor's
+// auto-save holds the same story.
+function withoutEditor(store) {
+  try {
+    openStory(JSON.parse(localStorage.getItem('magicbox-editor')), 'Aus dem Editor');
+  } catch (_) {
+    restoreLast(store);
+    showLoadError('Der Editor antwortet nicht. Klicke dort noch einmal auf „▶ Play“ oder lade die exportierte story.json.');
+  }
+}
+
+function start() {
+  const store = readStore();
+  const fromEditor = new URLSearchParams(location.search).get('from') === 'editor';
+  debug = fromEditor || !!store.debug;
+
+  if (!fromEditor) {
+    restoreLast(store);
+  } else if (!window.opener) {
+    withoutEditor(store);
+  } else {
+    const fallback = setTimeout(() => withoutEditor(store), 1500);
+    window.addEventListener('message', e => {
+      if (e.source !== window.opener || e.data?.type !== 'magicbox-story') return;
+      clearTimeout(fallback);
+      try {
+        openStory(e.data.story, 'Aus dem Editor');
+      } catch (err) {
+        showLoadError(err.message);
+      }
+    });
+    // '*' because file:// pages have no usable origin. The message is only a signal.
+    window.opener.postMessage({ type: 'magicbox-ready' }, '*');
+  }
+  setDebug(debug);
+}
+start();
+</script>
+</body>
+</html>

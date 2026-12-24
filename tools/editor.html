@@ -14,6 +14,7 @@
        into story.cpp (replacing the Content section + storyBegin) and update
        the `extern StoryNode ...;` line in story.h accordingly.
     4. Build with PlatformIO as usual.
+  Play → opens the current story in simulator.html (no box needed).
 
   Auto-saves to localStorage on every change.
 -->
@@ -230,6 +231,7 @@
   <button onclick="document.getElementById('import-file').click()" class="px-3 py-1 bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-sm rounded">Import JSON</button>
   <button onclick="exportJson()" class="px-3 py-1 bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-sm rounded">Export JSON</button>
   <button onclick="exportCpp()" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-sm rounded">Export C++</button>
+  <button onclick="playStory()" class="px-3 py-1 bg-violet-600 hover:bg-violet-700 text-white text-sm rounded" title="Play this story in simulator.html">▶ Play</button>
   <button onclick="clearAll()" class="px-3 py-1 bg-slate-200 hover:bg-red-200 dark:bg-slate-700 dark:hover:bg-red-900 text-sm rounded">Clear</button>
   <div class="flex-1"></div>
   <span id="status" class="text-xs text-slate-500 dark:text-slate-400"></span>
@@ -1589,6 +1591,29 @@ function cppString(s) {
     .replace(/\r/g, '')
     .replace(/\n/g, '\\n') + '"';
 }
+
+// ============================================================
+// Play: hands the current story to simulator.html (same folder)
+// ============================================================
+let simulatorWindow = null;
+
+function playStory() {
+  if (state.nodes.length === 0) { updateStatus('Nothing to play yet, add a node first'); return; }
+  simulatorWindow = window.open('simulator.html?from=editor', 'magicbox-simulator');
+  if (simulatorWindow) simulatorWindow.focus();
+  else updateStatus('The browser blocked the simulator window, allow pop-ups for this page');
+}
+
+// The simulator asks for the story once it has loaded (and again after a
+// reload, so it always gets the current state). postMessage instead of
+// localStorage because file:// pages don't share storage in every browser.
+window.addEventListener('message', e => {
+  if (!simulatorWindow || e.source !== simulatorWindow || e.data?.type !== 'magicbox-ready') return;
+  simulatorWindow.postMessage({
+    type: 'magicbox-story',
+    story: { nodes: state.nodes, startNodeId: state.startNodeId },
+  }, '*');   // file:// pages have no origin to name here
+});
 
 // ============================================================
 // Modal
